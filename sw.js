@@ -1,5 +1,5 @@
 // Cache offline dell'app (i dati restano nel dispositivo, in localStorage)
-const CACHE = 'jaecoo7-v8';
+const CACHE = 'jaecoo7-v11';
 const FILES = ['./', './index.html', './manifest.webmanifest', './icon-180.png', './icon-512.png'];
 
 self.addEventListener('install', e => {
@@ -14,16 +14,20 @@ self.addEventListener('activate', e => {
   );
 });
 
-// Rete prima (così gli aggiornamenti arrivano subito), cache se offline
+// Risparmio batteria: l'app si apre subito dalla copia salvata, senza aspettare la rete.
+// Il controllo degli aggiornamenti avviene al massimo una volta ogni 6 ore, in background:
+// la nuova versione si vede alla riapertura successiva.
+const CHECK_EVERY = 6 * 3600 * 1000;
+let lastCheck = 0;
+
 self.addEventListener('fetch', e => {
-  if (e.request.method !== 'GET') return;
-  e.respondWith(
-    fetch(e.request)
-      .then(r => {
-        const copy = r.clone();
-        caches.open(CACHE).then(c => c.put(e.request, copy));
-        return r;
-      })
-      .catch(() => caches.match(e.request, { ignoreSearch: true }))
-  );
+  const req = e.request;
+  if (req.method !== 'GET' || new URL(req.url).origin !== location.origin) return;
+  e.respondWith(caches.open(CACHE).then(async cache => {
+    const hit = await cache.match(req, { ignoreSearch: true });
+    const refresh = () => fetch(req).then(r => { if (r.ok) cache.put(req, r.clone()); return r; });
+    if (!hit) return refresh().catch(() => cache.match('./index.html'));
+    if (Date.now() - lastCheck > CHECK_EVERY) { lastCheck = Date.now(); e.waitUntil(refresh().catch(() => {})); }
+    return hit;
+  }));
 });
