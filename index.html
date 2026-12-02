@@ -313,7 +313,8 @@ const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 
 const byDate = (a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0;
 
 /* ================= Formattazione ================= */
-const nf = (d) => new Intl.NumberFormat('it-IT', { minimumFractionDigits: d, maximumFractionDigits: d });
+// useGrouping 'always': anche i numeri di 4 cifre hanno il punto (5.924 come 15.059)
+const nf = (d) => new Intl.NumberFormat('it-IT', { minimumFractionDigits: d, maximumFractionDigits: d, useGrouping: 'always' });
 const F0 = nf(0), F1 = nf(1), F2 = nf(2), F3 = nf(3);
 const eur = v => F2.format(v || 0) + ' €';
 const MESI = ['gen','feb','mar','apr','mag','giu','lug','ago','set','ott','nov','dic'];
@@ -328,6 +329,8 @@ const days = s => Date.UTC(+s.slice(0,4), +s.slice(5,7) - 1, +s.slice(8,10)) / 8
 const fromDays = n => new Date(n * 864e5).toISOString().slice(0, 10);
 const addMonths = (k, n) => { let y = +k.slice(0,4), m = +k.slice(5) - 1 + n; y += Math.floor(m / 12); m = ((m % 12) + 12) % 12; return y + '-' + String(m + 1).padStart(2, '0'); };
 const num = v => { if (v === '' || v == null) return null; const n = parseFloat(String(v).replace(',', '.')); return isFinite(n) ? n : null; };
+// Per km e autonomia (numeri interi): "16.090", "16 090" e "16090" valgono tutti 16090
+const numKm = v => { if (v === '' || v == null) return null; const n = parseFloat(String(v).replace(/[.\s']/g, '').replace(',', '.')); return isFinite(n) ? n : null; };
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
 
 /* ================= Calcoli ================= */
@@ -353,12 +356,14 @@ function odoSorted() {
     ...db.maint.filter(m => m.km).map(m => ({ id: m.id, date: m.date, km: m.km, src: 'maint' }))];
   return _odo = all.sort((a, b) => byDate(a, b) || a.km - b.km);
 }
-function kmAt(date) { return memo('ka' + date, () => _kmAt(date)); }
-function _kmAt(date) {
+// edge: 'end' = km a fine giornata (ultima lettura del giorno), 'start' = km a inizio giornata (prima lettura del giorno).
+// Serve quando nello stesso giorno ci sono più letture (es. km al mattino e ricarica la sera).
+function kmAt(date, edge = 'end') { return memo('ka' + date + edge, () => _kmAt(date, edge)); }
+function _kmAt(date, edge) {
   const o = odoSorted();
   if (!o.length || date < o[0].date || date > o[o.length - 1].date) return null;
   for (let i = 0; i < o.length; i++) {
-    if (o[i].date === date) { let j = i; while (o[j + 1] && o[j + 1].date === date) j++; return o[j].km; }
+    if (o[i].date === date) { if (edge === 'start') return o[i].km; let j = i; while (o[j + 1] && o[j + 1].date === date) j++; return o[j].km; }
     if (o[i].date > date) {
       const a = o[i - 1], b = o[i];
       return a.km + (b.km - a.km) * (days(date) - days(a.date)) / (days(b.date) - days(a.date));
@@ -373,7 +378,8 @@ function _kmBetween(a, b) {
   if (o.length < 2) return null;
   const s = a > o[0].date ? a : o[0].date, e = b < o[o.length - 1].date ? b : o[o.length - 1].date;
   if (s >= e) return null;
-  return { km: kmAt(e) - kmAt(s), partial: s > a || e < b, s, e };
+  // inizio periodo = inizio giornata; fine periodo = inizio del giorno escluso b, oppure fine giornata dell'ultima lettura
+  return { km: kmAt(e, e === b ? 'start' : 'end') - kmAt(s, 'start'), partial: s > a || e < b, s, e };
 }
 function monthStats(k) { return memo('ms' + k, () => _monthStats(k)); }
 function _monthStats(k) {
@@ -406,9 +412,12 @@ function _periodStats(months) {
   const last = o[o.length - 1].date;
   let start = months === 'all' ? o[0].date : fromDays(days(last) - Math.round(months * 30.44));
   if (start < o[0].date) start = o[0].date;
-  const r = kmBetween(start, last);
+  // fine del periodo = fine giornata dell'ultima lettura (b = giorno dopo, escluso)
+  const r = kmBetween(start, fromDays(days(last) + 1));
   if (!r || r.km <= 0) return null;
-  const inW = x => x.date > start && x.date <= last;
+  // "Tutto": il giorno della prima lettura si esclude (il rifornimento iniziale riempie il serbatoio prima di partire).
+  // Negli altri periodi si conta dal giorno di inizio compreso, come i km.
+  const inW = x => (months === 'all' ? x.date > start : x.date >= start) && x.date <= last;
   const ch = db.charges.filter(inW), fu = db.fuel.filter(inW);
   const el = ch.reduce((t, c) => t + chargeCost(c), 0), kwh = ch.reduce((t, c) => t + kwhBatt(c), 0), kwhG = ch.reduce((t, c) => t + kwhGrid(c), 0);
   const fe = fu.reduce((t, f) => t + f.total, 0), fl = fu.reduce((t, f) => t + liters(f), 0);
@@ -475,7 +484,7 @@ function _fuelUsedBetween(a, b) {
     if (iv.to < a || iv.from >= b) continue;
     let f = 1;
     if (iv.from < a || iv.to >= b) {
-      const ka = iv.from >= a ? iv.k0 : kmAt(a), kb = iv.to < b ? iv.k1 : kmAt(b);
+      const ka = iv.from >= a ? iv.k0 : kmAt(a, 'start'), kb = iv.to < b ? iv.k1 : kmAt(b, 'start');
       if (ka == null || kb == null) continue;
       f = Math.max(0, Math.min(1, (Math.min(kb, iv.k1) - Math.max(ka, iv.k0)) / iv.km));
     }
@@ -506,7 +515,9 @@ function tankNow() {
 }
 
 // Scadenze: assicurazione/bollo (dalla data di scadenza), revisione, tagliando
-const addYears = (d, n) => (+d.slice(0, 4) + n) + d.slice(4);
+// + n anni; il 29 febbraio diventa 28 negli anni non bisestili
+const addYears = (d, n) => { const y = +d.slice(0, 4) + n, md = d.slice(4); return y + (md === '-02-29' && new Date(y, 1, 29).getMonth() !== 1 ? '-02-28' : md); };
+const endOfMonth = d => d.slice(0, 8) + String(new Date(+d.slice(0, 4), +d.slice(5, 7), 0).getDate()).padStart(2, '0');
 function kmPerDay() {
   const o = odoSorted(); if (o.length < 2) return null;
   const b = o[o.length - 1], from = fromDays(days(b.date) - 90);
@@ -522,7 +533,7 @@ function _deadlines() {
   for (const t of ['Assicurazione', 'Bollo', 'Altro']) if (by[t]) out.push({ label: t, date: by[t].expiry });
   // Revisione: dopo 4 anni dall'immatricolazione, poi ogni 2 anni
   if (by.Revisione) out.push({ label: 'Revisione', date: by.Revisione.expiry });
-  else if (s.regDate) out.push({ label: 'Revisione', date: addYears(s.regDate, 4), sub: 'prima revisione' });
+  else if (s.regDate) out.push({ label: 'Revisione', date: endOfMonth(addYears(s.regDate, 4)), sub: 'prima revisione, entro fine mese' });
   else out.push({ label: 'Revisione', date: null, sub: 'Imposta la data di immatricolazione', action: 'openSettings()' });
   // Tagliando: ogni N km o N mesi, quello che arriva prima
   const last = [...db.maint].filter(isService).sort(byDate).pop();
@@ -559,17 +570,28 @@ function statsBetween(a, b) { // [a, b)
 function monthCompare(k) {
   const t = today(), pk = addMonths(k, -1), next = addMonths(k, 1) + '-01';
   if (k !== mk(t)) return { cur: statsBetween(k + '-01', next), prev: statsBetween(pk + '-01', k + '-01'), label: `vs ${mShort(pk)}` };
-  const d = +t.slice(8, 10), pLen = new Date(+pk.slice(0, 4), +pk.slice(5, 7), 0).getDate();
+  const pLen = new Date(+pk.slice(0, 4), +pk.slice(5, 7), 0).getDate();
+  const prevUpTo = d => d >= pLen ? k + '-01' : pk + '-' + String(d + 1).padStart(2, '0');
+  const d = +t.slice(8, 10);
   const cur = statsBetween(k + '-01', fromDays(days(t) + 1));
-  const prev = statsBetween(pk + '-01', d >= pLen ? k + '-01' : pk + '-' + String(d + 1).padStart(2, '0'));
-  return { cur, prev, label: `vs 1–${Math.min(d, pLen)} ${mShort(pk)}` };
+  const prev = statsBetween(pk + '-01', prevUpTo(d));
+  // Km: si confrontano fino al giorno dell'ultima lettura di questo mese (dopo non si sa quanti km hai fatto)
+  const o = odoSorted(), lastR = o.length ? o[o.length - 1].date : null;
+  cur.km = prev.km = null;
+  let kmLabel = '';
+  if (lastR && mk(lastR) === k) {
+    const dk = +lastR.slice(8, 10), rc = kmBetween(k + '-01', fromDays(days(lastR) + 1)), rp = kmBetween(pk + '-01', prevUpTo(dk));
+    cur.km = rc ? rc.km : null; prev.km = rp && !rp.partial ? rp.km : null;
+    kmLabel = `vs 1–${Math.min(dk, pLen)} ${mShort(pk)}`;
+  }
+  return { cur, prev, label: `vs 1–${Math.min(d, pLen)} ${mShort(pk)}`, kmLabel };
 }
 /* Riquadri del mese, con frecce ‹ › per sfogliare i mesi passati */
 function monthSection() {
   const months = allMonths(), curK = mk(today());
   const k = state.month && months.includes(state.month) ? state.month : curK, i = months.indexOf(k);
   const m = monthStats(k), mc = monthCompare(k), L = mc.label, isCur = k === curK;
-  const kmTile = m.km != null ? tile('Km', F0.format(m.km), m.kmPartial ? ' fin qui' : '', null, delta(mc.cur.km, mc.prev.km, null, L))
+  const kmTile = m.km != null ? tile('Km', F0.format(m.km), m.kmPartial ? ' fin qui' : '', null, delta(mc.cur.km, mc.prev.km, null, mc.kmLabel || L))
     : isCur ? `<button class="tile" onclick="editOdo()" style="text-align:left"><div class="l">Km</div><div class="n" style="color:var(--blue);font-size:17px;margin-top:10px">+ Aggiungi lettura</div></button>`
     : tile('Km', '–', '');
   const prevK = i > 0 ? months[i - 1] : null, nextK = i < months.length - 1 ? months[i + 1] : null;
@@ -715,7 +737,7 @@ function renderHome() {
     h += `<div class="tiles" style="margin-top:8px">
       ${tile('Costo energia', F2.format(p.energy / k100), '€/100 km')}
       ${tile('Km percorsi', F0.format(p.km), 'km')}
-      ${tile('Benzina', F1.format(p.fl / k100), 'L/100 km', '--fuel')}
+      ${tile('Benzina', F1.format(p.flUsed / k100), p.fuelMeasured ? 'L/100 km misurati' : 'L/100 km', '--fuel')}
       ${tile('Elettricità', F1.format(p.kwh / k100), 'kWh/100 km', '--el')}
       ${tile('Quota elettrica', p.energy ? F0.format(p.el / p.energy * 100) : '–', '% spesa')}
       ${tile('Tutto incluso', F2.format((p.energy + p.mt + p.fees) / p.km), '€/km')}
@@ -786,9 +808,9 @@ function yearDonut() {
   const inY = x => x.date.slice(0, 4) === Y, sum = (a, f) => a.filter(inY).reduce((t, x) => t + f(x), 0);
   const cats = [
     { n: 'Elettricità', c: 'var(--el)', v: sum(db.charges, chargeCost) },
-    { n: 'Manutenzione', c: 'var(--maint)', v: sum(db.maint, m => m.cost || 0) },
+    { n: 'Manutenzione e revisione', c: 'var(--maint)', v: sum(db.maint, m => m.cost || 0) + sum(db.fees.filter(f => f.type === 'Revisione' || f.type === 'Altro'), f => f.cost || 0) },
     { n: 'Benzina', c: 'var(--fuel)', v: sum(db.fuel, f => f.total) },
-    { n: 'Assicurazione e bollo', c: 'var(--fees)', v: sum(db.fees, f => f.cost || 0) },
+    { n: 'Assicurazione e bollo', c: 'var(--fees)', v: sum(db.fees.filter(f => f.type === 'Assicurazione' || f.type === 'Bollo'), f => f.cost || 0) },
   ];
   const tot = cats.reduce((t, c) => t + c.v, 0);
   if (!tot) return '';
@@ -832,7 +854,7 @@ function lineChart({ id, data, sel, color, fmt, unit, avgLabel, aria, detail, ar
   });
   const avg = data.reduce((t, d) => t + d.v, 0) / data.length, s = sel != null ? data[sel] : null, lastD = data[data.length - 1];
   const head = s ? `<div><div class="sub">${mLabel(s.k)}</div><div class="big num">${fmt(s.v)} ${unit}</div></div>${detail ? `<div class="sub num" style="text-align:right">${detail(s)}</div>` : ''}`
-    : `<div><div class="sub">${avgLabel}${showLast ? ' · ' + mShort(lastD.k) : ''}</div><div class="big num">${fmt(showLast ? lastD.v : avg)} ${unit}</div></div><div class="sub">Tocca un mese</div>`;
+    : `<div><div class="sub">${showLast ? (typeof avgLabel === 'function' ? avgLabel(lastD) : avgLabel + ' · ' + MESI_L[+lastD.k.slice(5) - 1].toLowerCase()) : avgLabel}</div><div class="big num">${fmt(showLast ? lastD.v : avg)} ${unit}</div></div><div class="sub">Tocca un mese</div>`;
   return `<div class="chart" id="${id}"><div class="head">${head}</div><svg class="plot" viewBox="0 0 ${W} ${H}" role="img" aria-label="${aria}">${g}</svg></div>`;
 }
 /* €/100 km per i mesi completi (ultimi 12) */
@@ -861,7 +883,7 @@ function _consMonths() {
     const w = ms.slice(Math.max(0, i - 2), i + 1).filter(x => x.km > 0 && !x.kmPartial);
     const sum = f => w.reduce((t, x) => t + f(x), 0);
     const km = sum(x => x.km), fl = sum(x => x.fuelL), kwhG = sum(x => x.kwhHomeGrid + x.kwhPub);
-    out.push({ k: s.k, measured: false, l: fl / km * 100, kwh: sum(x => x.kwhB) / km * 100,
+    out.push({ k: s.k, measured: false, l: fl / km * 100, kwh: s.kwhB / s.km * 100,  // elettricità: sempre il singolo mese (ricarichi quasi ogni giorno: caricato ≈ usato)
       elL: kwhG / KWH_PER_L / km * 100,          // elettricità convertita in litri (energia)
       comb: (fl + kwhG / KWH_PER_L) / km * 100 }); // consumo combinato, litri equivalenti
   });
@@ -877,7 +899,7 @@ function consumiSection() {
   const tank = lkm > 0 ? s.tankL / lkm * 100 : null;
   const cm = consMonths();
   const elL = p.kwhG / KWH_PER_L / k100, comb = lkm + elL;
-  let h = `<h2>Consumi medi<span>ultimi 3 mesi</span></h2><div class="tiles">
+  let h = `<h2>Consumi medi<span>media degli ultimi 3 mesi</span></h2><div class="tiles">
     <div class="tile wide"><div class="l">Consumo combinato (benzina + elettricità)<span class="pill">${p.fuelMeasured ? 'misurato' : 'da acquisti'}</span></div>
       <div class="n num">${F1.format(comb)}<small>L/100 km equivalenti</small></div>
       <div class="combo"><i style="width:${comb ? lkm / comb * 100 : 0}%;background:var(--fuel)"></i><i style="width:${comb ? elL / comb * 100 : 0}%;background:var(--el)"></i></div>
@@ -894,13 +916,13 @@ function consumiSection() {
   if (cm.length >= 2) {
     const src = x => x.measured ? 'misurato' : 'da acquisti, media 3 mesi';
     h += `<div style="height:10px"></div>` + lineChart({ id: 'cons-c', data: cm.map(x => ({ k: x.k, v: x.comb, x })), sel: state.consCSel, color: 'var(--ink)', area: true, showLast: true,
-      fmt: v => F1.format(v), unit: 'L/100 km eq.', avgLabel: 'Combinato', aria: 'Consumo combinato in litri equivalenti, mese per mese',
+      fmt: v => F1.format(v), unit: 'L/100 km eq.', avgLabel: d => 'Combinato · ' + (d.x.measured ? MESI_L[+d.k.slice(5) - 1].toLowerCase() : 'media 3 mesi fino a ' + MESI_L[+d.k.slice(5) - 1].toLowerCase()), aria: 'Consumo combinato in litri equivalenti, mese per mese',
       detail: d => `benzina ${F1.format(d.x.l)} · elettr. ${F1.format(d.x.elL)}<br>${src(d.x)}` });
     h += `<div style="height:10px"></div>` + lineChart({ id: 'cons-l', data: cm.map(x => ({ k: x.k, v: x.l, x })), sel: state.consLSel, color: 'var(--fuel)', area: true, showLast: true,
-      fmt: v => F1.format(v), unit: 'L/100 km', avgLabel: 'Benzina', aria: 'Consumo di benzina, mese per mese', detail: d => src(d.x) });
+      fmt: v => F1.format(v), unit: 'L/100 km', avgLabel: d => 'Benzina · ' + (d.x.measured ? MESI_L[+d.k.slice(5) - 1].toLowerCase() : 'media 3 mesi fino a ' + MESI_L[+d.k.slice(5) - 1].toLowerCase()), aria: 'Consumo di benzina, mese per mese', detail: d => src(d.x) });
     h += `<div style="height:10px"></div>` + lineChart({ id: 'cons-k', data: cm.map(x => ({ k: x.k, v: x.kwh })), sel: state.consKSel, color: 'var(--el)', area: true, showLast: true,
       fmt: v => F1.format(v), unit: 'kWh/100 km', avgLabel: 'Elettricità', aria: 'Consumo elettrico, mese per mese' });
-    h += `<p class="note">Mesi con le letture di autonomia: benzina consumata davvero in quel mese. Mesi senza: benzina acquistata, come media dei 3 mesi fino a quello indicato. Tocca un mese per vedere quale dei due.</p>`;
+    h += `<p class="note">Elettricità: valore del singolo mese. Benzina: nei mesi con le letture di autonomia è quella consumata davvero in quel mese; negli altri è quella acquistata, come media dei 3 mesi fino a quello indicato (un pieno a fine mese altrimenti creerebbe picchi). Il titolo di ogni grafico dice quale dei due stai guardando.</p>`;
   }
   return h;
 }
@@ -1194,7 +1216,7 @@ function editCharge(id) {
     <div class="preview num" id="c-prev"></div>
     <p class="note">Lascia "kWh caricati" vuoto per calcolarli da capacità batteria (${F1.format(db.settings.capacity)} kWh) × differenza di percentuale. Se il dato lo leggi dall'auto o dalla colonnina, inseriscilo. Km e autonomia benzina sono facoltativi: con l'autonomia che vedi a schermo (e i km) l'app calcola la benzina consumata davvero.</p>`,
     () => {
-      const o = { id: c.id, date: val('c-date'), start: num(val('c-start')), end: num(val('c-end')), kwh: num(val('c-kwh')), place: c.place, cost: c.place === 'casa' ? null : num(val('c-cost')), km: num(val('c-km')), fuelRange: num(val('c-rng')) };
+      const o = { id: c.id, date: val('c-date'), start: num(val('c-start')), end: num(val('c-end')), kwh: num(val('c-kwh')), place: c.place, cost: c.place === 'casa' ? null : num(val('c-cost')), km: numKm(val('c-km')), fuelRange: numKm(val('c-rng')) };
       if (!rangeOk(o.fuelRange)) return false;
       if (!need(o.date && o.start != null && o.end != null && o.end > o.start && o.end <= 100 && o.start >= 0, 'Controlla data e percentuali')) return false;
       if (o.place !== 'casa' && !need(o.cost != null, 'Inserisci il costo della colonnina')) return false;
@@ -1230,8 +1252,8 @@ function editFuel(id) {
     <div class="preview num" id="f-prev"></div>
     <p class="note">Attiva "Pieno completo" quando riempi il serbatoio fino allo scatto. Se non fai il pieno, scrivi l'autonomia benzina che vedevi a schermo prima di rifornire. Con uno dei due l'app sa quanta benzina c'è nel serbatoio da ${F0.format(db.settings.tankL)} L (${F0.format(db.settings.rangeMax)} km di autonomia a pieno).</p>`,
     () => {
-      const full = document.getElementById('f-full').checked, rb = full ? null : num(val('f-rng'));
-      const o = { id: f.id, date: val('f-date'), total: num(val('f-tot')), ppl: num(val('f-ppl')), km: num(val('f-km')), full,
+      const full = document.getElementById('f-full').checked, rb = full ? null : numKm(val('f-rng'));
+      const o = { id: f.id, date: val('f-date'), total: num(val('f-tot')), ppl: num(val('f-ppl')), km: numKm(val('f-km')), full,
         rangeBefore: rb, level: full || rb != null ? null : (f.level ?? null) };
       if (!need(o.date && o.total > 0 && o.ppl > 0, 'Inserisci totale e prezzo al litro')) return false;
       if (!rangeOk(rb)) return false;
@@ -1244,7 +1266,7 @@ function editFuel(id) {
   const upd = () => {
     const t = num(val('f-tot')), p = num(val('f-ppl')), full = document.getElementById('f-full').checked, T = db.settings.tankL;
     document.getElementById('f-lvlbox').style.display = full ? 'none' : '';
-    const rb = num(val('f-rng')), R = db.settings.rangeMax;
+    const rb = numKm(val('f-rng')), R = db.settings.rangeMax;
     let s = t > 0 && p > 0 ? `<b>${F2.format(t / p)} litri</b>` : '';
     if (s && full) s += ` · prima ne avevi circa ${F0.format(Math.max(0, T - t / p))} L (≈ ${F0.format(Math.max(0, T - t / p) / T * R)} km di autonomia)`;
     else if (s && rb != null) { const after = Math.min(T, rangeToL(rb) + t / p); s += ` · dopo circa ${F0.format(after)} L (≈ ${F0.format(after / T * R)} km di autonomia)`; }
@@ -1259,7 +1281,7 @@ function editOdo(id) {
     ${fld('Autonomia benzina', 'o-rng', r.fuelRange, { u: 'km', ph: 'facoltativo' })}</div>
     <p class="note">Basta una lettura al mese (idealmente il primo giorno), ma puoi aggiungerne quante vuoi. Con l'autonomia benzina che vedi a schermo l'app calcola quanta benzina hai consumato davvero.</p>`,
     () => {
-      const o = { id: r.id, date: val('o-date'), km: num(val('o-km')), fuelRange: num(val('o-rng')) };
+      const o = { id: r.id, date: val('o-date'), km: numKm(val('o-km')), fuelRange: numKm(val('o-rng')) };
       if (!need(o.date && o.km >= 0, 'Inserisci data e km')) return false;
       if (!rangeOk(o.fuelRange)) return false;
       if (!kmOk(o.date, o.km, r.id)) return false;
@@ -1274,7 +1296,7 @@ function editMaint(id) {
     ${fld('Km', 'm-km', m.km, { u: 'km', ph: kmPh() })}${switchFld('È un tagliando', 'm-serv', id ? isService(m) : false)}</div>
     <p class="note">Il prossimo tagliando viene calcolato dall'ultimo intervento segnato come tagliando (ogni ${F0.format(db.settings.serviceKm)} km o ${db.settings.serviceMonths} mesi, modificabile nelle Impostazioni).</p>`,
     () => {
-      const o = { id: m.id, date: val('m-date'), desc: val('m-desc').trim(), cost: num(val('m-cost')) || 0, km: num(val('m-km')), service: document.getElementById('m-serv').checked };
+      const o = { id: m.id, date: val('m-date'), desc: val('m-desc').trim(), cost: num(val('m-cost')) || 0, km: numKm(val('m-km')), service: document.getElementById('m-serv').checked };
       if (!need(o.date && o.desc, 'Inserisci data e descrizione')) return false;
       if (!kmOk(o.date, o.km, m.id)) return false;
       upsert(db.maint, o); save(); toast('Manutenzione salvata');
@@ -1292,7 +1314,7 @@ function editFee(id) {
     () => {
       const o = { id: f.id, type: val('e-type'), date: val('e-date'), cost: num(val('e-cost')) || 0, expiry: val('e-exp'), desc: val('e-desc').trim() };
       if (!need(o.date, 'Inserisci la data')) return false;
-      if (!o.expiry) o.expiry = addYears(o.date, o.type === 'Revisione' ? 2 : 1);
+      if (!o.expiry) o.expiry = o.type === 'Revisione' ? endOfMonth(addYears(o.date, 2)) : addYears(o.date, 1);
       upsert(db.fees, o); save(); toast('Pagamento salvato');
     }, id && (() => remove(db.fees, id)));
 }
@@ -1337,8 +1359,8 @@ function openSettings() {
     <p class="note">I dati restano solo su questo iPhone. Esporta un backup ogni tanto e salvalo su iCloud Drive (File). L'importazione sostituisce tutti i dati attuali.</p>
     ${sec('trash', 'var(--red)', 'Dati')}<div class="group"><button class="row danger" id="s-wipe">Cancella tutti i dati</button></div>`,
     () => {
-      const cap = num(val('s-cap')), loss = num(val('s-loss')), ref = num(val('s-ref')), skm = num(val('s-skm')), smo = num(val('s-smo'));
-      const tank = num(val('s-tank')), range = num(val('s-range')), ev = num(val('s-ev'));
+      const cap = num(val('s-cap')), loss = num(val('s-loss')), ref = num(val('s-ref')), skm = numKm(val('s-skm')), smo = num(val('s-smo'));
+      const tank = num(val('s-tank')), range = numKm(val('s-range')), ev = num(val('s-ev'));
       if (!need(cap > 0 && loss >= 0 && loss < 100 && ref > 0 && skm > 0 && smo > 0 && tank > 0 && range > 0 && ev > 0, 'Valori non validi')) return false;
       db.settings = { carName: val('s-name').trim() || 'Jaecoo 7', carSub: val('s-sub').trim(), carColor: val('s-color'), regDate: val('s-reg'),
         capacity: cap, loss, petrolRef: ref, serviceKm: skm, serviceMonths: smo, tankL: tank, rangeMax: range, evCons: ev }; save(); toast('Impostazioni salvate');
